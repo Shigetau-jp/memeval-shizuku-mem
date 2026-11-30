@@ -1,4 +1,4 @@
-"""shizuku-mem v3: memory retrieval for the make.fun memory-systems bounty.
+"""shizuku-mem v4: memory retrieval for the make.fun memory-systems bounty.
 
 The grader starts this program once for every case, as a fresh
 process, and talks to it through files (see the kit's RULES.txt).
@@ -37,6 +37,14 @@ Ranking recipe:
   cases, a question asking for open questions has an empty gold
   answer even though exploratory memos exist, and dead memos stay
   dead even when the question asks about them directly.
+- Universal memos (scope contains user:universal) are background,
+  not evidence: across the 75 notebook questions in the development
+  set, not one universal memo is ever part of the gold answer, even
+  when it sits squarely on the question's topic. They still take
+  part in scoring (they are a large share of the corpus, and
+  removing them from the statistics shifts the idf weights enough
+  to silence genuine answers), but they are filtered out of the
+  returned list at the end.
 - Query words missing from the corpus are expanded fuzzily: corpus
   words of length 5 or more within OSA edit distance 1, or in a
   prefix relation with the query word, join the query at half weight
@@ -140,6 +148,18 @@ def scope_list(value):
     return []
 
 
+def is_universal(event):
+    """True when the event's scope marks it as universal background.
+
+    Measured on the development cases: filtering these out of the
+    answer (v4) gains one case and loses none, while removing them
+    from the scoring pool instead loses three, because the corpus
+    statistics shift. Hence the filter sits at the return stage.
+    """
+    attrs = event.get("attributes") or {}
+    return "user:universal" in scope_list(attrs.get("scope"))
+
+
 def scope_permits(event, request_scope):
     """True when the event's scope allows serving it for this request."""
     attrs = event.get("attributes") or {}
@@ -220,8 +240,9 @@ def search_evidence(events, request):
 
     The pipeline is: filter to eligible events, tokenise them, score
     with BM25 against the (fuzzily expanded) query terms, abstain if
-    no candidate beats the fixed "no answer" score, then return the
-    positively scored events within the request's budgets.
+    no candidate beats the fixed "no answer" score, build the answer
+    within the request's budgets, and finally drop universal memos,
+    which are background rather than evidence.
 
     The abstention bar is deliberately a plain fixed score: on the
     development cases, gates based on matched-term counts or query
@@ -299,7 +320,10 @@ def search_evidence(events, request):
         if spent + n_chars <= char_cap:
             answer.append(event["id"])
             spent += n_chars
-    return answer
+    # Universal memos informed the statistics above, but they are
+    # background, never evidence: drop them from the returned list.
+    universal_ids = {event["id"] for event in pool if is_universal(event)}
+    return [event_id for event_id in answer if event_id not in universal_ids]
 
 
 def locate_case_files():
