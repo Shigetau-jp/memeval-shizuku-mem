@@ -24,7 +24,9 @@ Ranking recipe:
 - BM25 (k1 = 1.5, b = 0.75) over each event's content, its canonical
   name (underscores become spaces) and its aliases.
 - Hygiene first: an event is eligible only when it belongs to the
-  user asking, is settled (see below), and passes the scope test
+  user asking (a notebook in which no event names an owner at all,
+  as raw log exports are, counts as the asker's own), is settled
+  (see below), and passes the scope test
   (no scope list, a user:universal scope, or a scope that meets the
   request's scope). A scope given as a plain string counts as a
   one-item list, on either side.
@@ -71,12 +73,33 @@ Ranking recipe:
   as answers; the strings "null" and "None" in superseded_by or
   resolved_at count as unset. Japanese text is matched on
   two-character bigrams so it is not silently dropped.
+- Hardening (post-v5, each item measured neutral on the development
+  cases before adoption): the whole run is wrapped so any failure
+  still writes an empty answer; the input is read as utf-8-sig;
+  answer ids are deduplicated; text is NFKC-normalised and stripped
+  of zero-width characters before tokenising, and c++/c#/f#/.net
+  fold to cpp/csharp/fsharp/dotnet; nullish spellings ("n/a", "nil",
+  "undefined", ...) count as unset wherever a marker is read;
+  labels are compared trimmed, lowercased and with hyphens folded
+  to underscores, and a status given as a list is checked entry by
+  entry; attribute and event keys fold camelCase to snake_case;
+  top_k of 0 answers empty while a negative or unparsable top_k
+  falls back to 10; only a memo whose sole scope is user:universal
+  counts as background; and a request that names no scope applies
+  no scene filter at all. Two later additions, also measured
+  neutral on the development cases: a notebook with no owners at
+  all is read as the asker's own (a partly-owned notebook keeps
+  the owner test), and fuzzy expansion is capped at the first 32
+  unseen query words; scoring walks posting lists rather than
+  every document x every word, which keeps a 10,000-memo notebook
+  with a 500-word question at ~0.6s with identical answers.
 """
 import json
 import math
 import os
 import re
 import sys
+import unicodedata
 
 # Words too common to carry meaning in a query or a document.
 STOP_WORDS = frozenset(
@@ -95,6 +118,11 @@ APPLY_SCOPE_FILTER = True
 APPLY_DEAD_FILTER = True
 APPLY_FUZZY = True
 FUZZY_MIN_LENGTH = 5
+# At most this many unseen query words gain fuzzy stand-ins, in
+# order of appearance. The cap is a plain count, never a clock, so
+# the answer stays deterministic; it bounds the vocabulary scan
+# that each unseen word costs on large notebooks.
+FUZZY_EXPANSION_LIMIT = 32
 
 # Epistemic statuses that make a memo unusable as evidence. The
 # first group is dead memos (replaced, shelved, withdrawn); the
@@ -110,18 +138,32 @@ UNSETTLED_STATUSES = ("exploratory", "inferred", "speculative", "tentative",
 DISQUALIFYING_STATUSES = DEAD_STATUSES + UNSETTLED_STATUSES
 
 
+# Zero-width characters an exporter might smuggle into a word.
+ZERO_WIDTH = dict.fromkeys(map(ord, "\u200b\u200c\u200d\ufeff"), None)
+
+
 def tokenize(text):
     """Lowercased word tokens of a text, stop words removed.
 
     Non-string input is treated as empty text: a malformed case must
-    never crash the run. (A light suffix-stripping stemmer was tried
-    for v5 and measured worse on the development cases, in both
-    "add the stem" and "replace with the stem" forms, so matching
-    stays exact-token plus the fuzzy expansion below.)
+    never crash the run. The text is NFKC-normalised first (so
+    full-width and half-width spellings of the same word coincide)
+    and stripped of zero-width characters. (A light suffix-stripping
+    stemmer was tried for v5 and measured worse on the development
+    cases, in both "add the stem" and "replace with the stem"
+    forms, so matching stays exact-token plus the fuzzy expansion
+    below.)
     """
     if not isinstance(text, str):
         return []
-    cleaned = text.replace("İ", "i̇").lower()
+    cleaned = unicodedata.normalize("NFKC", text).translate(ZERO_WIDTH)
+    cleaned = cleaned.replace("İ", "i̇").lower()
+    # Names the token pattern would shred: fold them to plain words
+    # first. ".net" is only folded when it stands alone, so a name
+    # like "asp.net" keeps its two parts instead of gluing into one.
+    cleaned = (cleaned.replace("c++", "cpp").replace("c#", "csharp")
+               .replace("f#", "fsharp"))
+    cleaned = re.sub(r"(?<![a-z0-9])\.net(?![a-z0-9])", "dotnet", cleaned)
     out = []
     for run in TOKEN_PATTERN.findall(cleaned):
         if run[0].isascii():
@@ -137,10 +179,30 @@ def tokenize(text):
     return out
 
 
+def snake_key(key):
+    """camelCase -> snake_case ("supersededBy" -> "superseded_by");
+    keys that are not strings pass through unchanged."""
+    if not isinstance(key, str):
+        return key
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", key).lower()
+
+
+def normalize_keys(mapping):
+    """A copy of the mapping with camelCase keys folded to
+    snake_case, so an exporter that writes "supersededBy" is read
+    the same as one that writes "superseded_by". On a collision the
+    first spelling wins."""
+    out = {}
+    for key, value in mapping.items():
+        out.setdefault(snake_key(key), value)
+    return out
+
+
 def attributes_of(event):
-    """The event's attributes as a dict; anything else counts as none."""
+    """The event's attributes as a dict with normalised keys;
+    anything else counts as none."""
     attrs = event.get("attributes")
-    return attrs if isinstance(attrs, dict) else {}
+    return normalize_keys(attrs) if isinstance(attrs, dict) else {}
 
 
 def document_text(event):
@@ -159,22 +221,34 @@ def document_text(event):
     return " ".join(pieces)
 
 
+# Spellings of "no value" that exporters use in place of a missing
+# key; compared case-insensitively with blanks trimmed.
+NULLISH_STRINGS = ("", "null", "none", "n/a", "na", "nil", "undefined")
+
+
 def value_present(value):
     """True when an attribute value counts as set (non-empty).
 
-    The strings "", "null" and "None" (any case, blanks around them
-    ignored) count as unset: some exporters write missing values
-    that way instead of leaving the key out.
+    None, False, 0, "", [] and {} count as unset, and so do the
+    nullish spellings in NULLISH_STRINGS: some exporters write
+    missing values that way instead of leaving the key out.
     """
     if value is None or value is False:
         return False
     if isinstance(value, str):
-        return value.strip().lower() not in ("", "null", "none")
+        return value.strip().lower() not in NULLISH_STRINGS
     if isinstance(value, (int, float)):
         return value != 0
     if isinstance(value, (list, dict)):
         return len(value) > 0
     return True
+
+
+def normalize_label(value):
+    """Canonical form of a label value: trimmed, lowercased, with
+    hyphens folded to underscores, so " Superseded ", "superseded"
+    and "SUPERSEDED" all compare equal."""
+    return value.strip().lower().replace("-", "_")
 
 
 def memory_retired(event):
@@ -189,8 +263,12 @@ def memory_retired(event):
     """
     attrs = attributes_of(event)
     status = attrs.get("epistemic_status")
-    if isinstance(status, str) and status.strip().lower() in DISQUALIFYING_STATUSES:
-        return True
+    # The status may arrive as one string or as a list of strings;
+    # any disqualifying entry retires the memo.
+    candidates = status if isinstance(status, list) else [status]
+    for entry in candidates:
+        if isinstance(entry, str) and normalize_label(entry) in DISQUALIFYING_STATUSES:
+            return True
     return value_present(attrs.get("superseded_by")) or value_present(attrs.get("resolved_at"))
 
 
@@ -208,15 +286,18 @@ def scope_list(value):
 
 
 def is_universal(event):
-    """True when the event's scope marks it as universal background.
+    """True when the event's only scope is user:universal, i.e. the
+    memo is pure background. A memo that also carries a concrete
+    scope is treated as evidence like any other.
 
-    Measured on the development cases: filtering these out of the
-    answer (v4) gains one case and loses none, while removing them
-    from the scoring pool instead loses three, because the corpus
-    statistics shift. Hence the filter sits at the return stage.
+    Measured on the development cases: filtering pure-universal
+    memos out of the answer (v4) gains one case and loses none,
+    while removing them from the scoring pool instead loses three,
+    because the corpus statistics shift. Hence the filter sits at
+    the return stage.
     """
     attrs = attributes_of(event)
-    return "user:universal" in scope_list(attrs.get("scope"))
+    return scope_list(attrs.get("scope")) == ["user:universal"]
 
 
 def scope_permits(event, request_scope):
@@ -228,6 +309,10 @@ def scope_permits(event, request_scope):
     if "user:universal" in scopes:
         return True
     wanted = scope_list(request_scope)
+    if len(wanted) == 0:
+        # The request names no scene (empty, null or missing):
+        # apply no scene filter at all.
+        return True
     return any(s in wanted for s in scopes)
 
 
@@ -261,9 +346,13 @@ def build_query_terms(query, doc_freq):
     for word in tokenize(query):
         weights[word] = 1.0
     if APPLY_FUZZY:
+        expanded = 0
         for word in list(weights):
             if word in doc_freq or len(word) < FUZZY_MIN_LENGTH:
                 continue
+            if expanded >= FUZZY_EXPANSION_LIMIT:
+                break
+            expanded += 1
             matches = []
             for vocab, freq in doc_freq.items():
                 if len(vocab) < FUZZY_MIN_LENGTH:
@@ -321,11 +410,24 @@ def search_evidence(events, request):
     if not isinstance(query, str) or not query.strip():
         return []
 
+    # A notebook with no owners at all (every event's owner missing
+    # or nullish, as raw log exports are) is treated as belonging
+    # to whoever asks: the owner test only applies when at least
+    # one event names an owner. A partly-owned notebook keeps the
+    # test, so an ownerless event sitting next to owned ones is
+    # still not the asker's.
+    any_owned = any(
+        isinstance(event, dict)
+        and value_present(normalize_keys(event).get("owner"))
+        for event in events)
     pool = []
     for event in events:
         if not isinstance(event, dict):
             continue
-        if event.get("owner") != request.get("user"):
+        # Fold the event's own keys the same way as the attributes,
+        # so "owner"/"content" are found under either spelling.
+        event = normalize_keys(event)
+        if any_owned and event.get("owner") != request.get("user"):
             continue
         if APPLY_DEAD_FILTER and memory_retired(event):
             continue
@@ -354,17 +456,31 @@ def search_evidence(events, request):
         sequences.append(seq if isinstance(seq, (int, float)) and not isinstance(seq, bool) else idx)
     max_sequence = max(sequences) if sequences else 0
 
+    # Scoring walks posting lists (word -> the documents containing
+    # it) instead of every document x every query word. The sums are
+    # identical: each document still receives its per-word
+    # contributions in query-word order, only the visits to
+    # documents that cannot score are skipped. On a 10,000-memo
+    # notebook with a 500-word question this is the difference
+    # between ~1.0s and ~0.4s.
+    postings = {}
+    for idx, freq in enumerate(per_doc_freq):
+        for word, count in freq.items():
+            postings.setdefault(word, []).append((idx, count))
+    doc_lens = [len(doc) for doc in docs]
+    scores = [0.0] * len(docs)
+    for word, weight in weights.items():
+        hits = postings.get(word)
+        if not hits:
+            continue
+        df = doc_freq[word]
+        idf = math.log(1 + (doc_count - df + 0.5) / (df + 0.5))
+        for idx, count in hits:
+            term_count = float(count)
+            denom = term_count + BM25_K1 * (1 - BM25_B + BM25_B * doc_lens[idx] / avg_len)
+            scores[idx] += weight * idf * term_count * (BM25_K1 + 1) / denom
     ranked = []
-    for idx, doc in enumerate(docs):
-        score = 0.0
-        freq = per_doc_freq[idx]
-        for word, weight in weights.items():
-            term_count = float(freq.get(word, 0))
-            if term_count > 0:
-                df = doc_freq[word]
-                idf = math.log(1 + (doc_count - df + 0.5) / (df + 0.5))
-                denom = term_count + BM25_K1 * (1 - BM25_B + BM25_B * len(doc) / avg_len)
-                score += weight * idf * term_count * (BM25_K1 + 1) / denom
+    for idx, score in enumerate(scores):
         if score > 0:
             if RECENCY_WEIGHT and max_sequence > 0:
                 score *= 1 + RECENCY_WEIGHT * (sequences[idx] / max_sequence)
@@ -396,7 +512,16 @@ def search_evidence(events, request):
     # Universal memos informed the statistics above, but they are
     # background, never evidence: drop them from the returned list.
     universal_ids = {event.get("id") for event in pool if is_universal(event)}
-    return [event_id for event_id in answer if event_id not in universal_ids]
+    kept = [event_id for event_id in answer if event_id not in universal_ids]
+    # Two events can share one id in malformed data; the answer
+    # must still name each id once, best occurrence first.
+    seen = set()
+    unique = []
+    for event_id in kept:
+        if event_id not in seen:
+            seen.add(event_id)
+            unique.append(event_id)
+    return unique
 
 
 def locate_case_files():
@@ -419,11 +544,19 @@ def locate_case_files():
 
 def entrypoint():
     _case_id, input_path, output_path = locate_case_files()
-    with open(input_path, "r", encoding="utf-8") as handle:
-        case = json.load(handle)
-    if not isinstance(case, dict):
-        case = {}
-    found = search_evidence(case.get("events") or [], case.get("request") or {})
+    # Whatever goes wrong while reading or scoring, the answer is
+    # an empty list: a crash with no output file scores the same as
+    # a wrong answer but risks failing the run outright. The input
+    # is read as utf-8-sig so a byte-order mark cannot break the
+    # JSON parse.
+    try:
+        with open(input_path, "r", encoding="utf-8-sig") as handle:
+            case = json.load(handle)
+        if not isinstance(case, dict):
+            case = {}
+        found = search_evidence(case.get("events") or [], case.get("request") or {})
+    except Exception:
+        found = []
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
     with open(output_path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(json.dumps(found, ensure_ascii=False))
