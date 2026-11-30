@@ -1,4 +1,4 @@
-"""shizuku-mem v2: memory retrieval for the make.fun memory-systems bounty.
+"""shizuku-mem v3: memory retrieval for the make.fun memory-systems bounty.
 
 The grader starts this program once for every case, as a fresh
 process, and talks to it through files (see the kit's RULES.txt).
@@ -24,11 +24,19 @@ Ranking recipe:
 - BM25 (k1 = 1.5, b = 0.75) over each event's content, its canonical
   name (underscores become spaces) and its aliases.
 - Hygiene first: an event is eligible only when it belongs to the
-  user asking, is not retired (superseded or archived status, a
-  superseded_by pointer, or a resolved_at stamp), and passes the
-  scope test (no scope list, a user:universal scope, or a scope that
-  meets the request's scope). A scope given as a plain string counts
-  as a one-item list, on either side.
+  user asking, is settled (see below), and passes the scope test
+  (no scope list, a user:universal scope, or a scope that meets the
+  request's scope). A scope given as a plain string counts as a
+  one-item list, on either side.
+- Settled means the maker's epistemic_status is not one of the
+  disqualifying values: superseded or archived (replaced or shelved),
+  exploratory (still under consideration), or inferred (a guess the
+  maker never confirmed); a superseded_by pointer or a resolved_at
+  stamp also retires an event. The benchmark's own design treats
+  not-yet-settled memos as no evidence at all: in the development
+  cases, a question asking for open questions has an empty gold
+  answer even though exploratory memos exist, and dead memos stay
+  dead even when the question asks about them directly.
 - Query words missing from the corpus are expanded fuzzily: corpus
   words of length 5 or more within OSA edit distance 1, or in a
   prefix relation with the query word, join the query at half weight
@@ -70,6 +78,10 @@ APPLY_DEAD_FILTER = True
 APPLY_FUZZY = True
 FUZZY_MIN_LENGTH = 5
 
+# Epistemic statuses that make a memo unusable as evidence: it was
+# replaced, shelved, is still being considered, or was only inferred.
+DISQUALIFYING_STATUSES = ("superseded", "archived", "exploratory", "inferred")
+
 
 def tokenize(text):
     """Lowercased word tokens of a text, stop words removed."""
@@ -103,9 +115,17 @@ def value_present(value):
 
 
 def memory_retired(event):
-    """True when the event has been superseded, archived or resolved."""
+    """True when the event cannot serve as evidence: it carries a
+    disqualifying epistemic status, a superseded_by pointer, or a
+    resolved_at stamp.
+
+    The name is historical (v1 retired only dead memos); since v3 it
+    also retires the not-yet-settled statuses, which measured as a
+    clean win on the development cases (four false positives gone,
+    no new false negatives).
+    """
     attrs = event.get("attributes") or {}
-    if attrs.get("epistemic_status") in ("superseded", "archived"):
+    if attrs.get("epistemic_status") in DISQUALIFYING_STATUSES:
         return True
     return value_present(attrs.get("superseded_by")) or value_present(attrs.get("resolved_at"))
 
@@ -206,8 +226,11 @@ def search_evidence(events, request):
     The abstention bar is deliberately a plain fixed score: on the
     development cases, gates based on matched-term counts or query
     coverage could not separate the false alarms from the genuine
-    single-term hits (the two sit in the same score band), so the
-    simpler rule was kept.
+    single-term hits (the two sit in the same score band), and a
+    "silence when the global winner is disqualified" rule also
+    measured worse than plain eligibility filtering, so both were
+    left out; the label-based eligibility above is what carries the
+    improvement.
     """
     query = request.get("query") or ""
     if not query.strip():
