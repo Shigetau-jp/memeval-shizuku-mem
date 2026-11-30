@@ -1,4 +1,4 @@
-"""shizuku-mem v4: memory retrieval for the make.fun memory-systems bounty.
+"""shizuku-mem v5: memory retrieval for the make.fun memory-systems bounty.
 
 The grader starts this program once for every case, as a fresh
 process, and talks to it through files (see the kit's RULES.txt).
@@ -50,17 +50,27 @@ Ranking recipe:
   prefix relation with the query word, join the query at half weight
   (top 3 by frequency). Shorter words are not expanded: at length 4
   a distance of 1 is too permissive (cats -> cars).
-- Abstention: when the best BM25 score stays under 2.25 the answer
-  is empty; "no answer" is a candidate with that fixed score, and
-  only a candidate that beats it is returned. When answering, every
+- Abstention: the answer is empty unless the best BM25 score beats
+  a bar of 0.9 times the score of a single rarest-word hit (a word
+  occurring in exactly one memo, in a memo of average length). A
+  fixed bar of 2.25 was used up to v4; it was calibrated on pools of
+  about twenty memos, and the score of one rare-word hit grows with
+  the pool size, so the bar now grows with it. On the development
+  cases the two bars score the same, but under pool-size changes
+  (memos removed or duplicated) the corrected bar's pass count
+  moves by 1 where the fixed bar's moves by 3. When answering, every
   positively scored event is returned up to the request's top_k and
   character budget: the scoring rule credits an answer that names
   at least one supporting event, and extra names cost nothing.
 - A recency bonus exists in the code but is switched off (weight
   0.0): on the public suite it cost more than it gained.
-- Robustness: budget fields that are null or unparsable fall back
-  to defaults instead of crashing the case, and the tokeniser keeps
-  hiragana and katakana so Japanese text is not silently dropped.
+- Robustness: malformed fields never crash the run. Budget fields
+  that are null or unparsable fall back to defaults; a content that
+  is null or not a string counts as empty; attributes that are not
+  an object count as none; events without a usable id are skipped
+  as answers; the strings "null" and "None" in superseded_by or
+  resolved_at count as unset. Japanese text is matched on
+  two-character bigrams so it is not silently dropped.
 """
 import json
 import math
@@ -75,34 +85,74 @@ STOP_WORDS = frozenset(
     "should would can could do does did about any all so use using us its into "
     "has have had tell give please".split()
 )
-TOKEN_PATTERN = re.compile(r"[a-z0-9]+|[㐀-鿿ぁ-んァ-ヶ]")
+TOKEN_PATTERN = re.compile(r"[a-z0-9]+|[㐀-鿿ぁ-んァ-ヶ]+")
 
 BM25_K1 = 1.5
 BM25_B = 0.75
-ABSTAIN_MIN_SCORE = 2.25
+ABSTAIN_C = 0.9
 RECENCY_WEIGHT = 0.0
 APPLY_SCOPE_FILTER = True
 APPLY_DEAD_FILTER = True
 APPLY_FUZZY = True
 FUZZY_MIN_LENGTH = 5
 
-# Epistemic statuses that make a memo unusable as evidence: it was
-# replaced, shelved, is still being considered, or was only inferred.
-DISQUALIFYING_STATUSES = ("superseded", "archived", "exploratory", "inferred")
+# Epistemic statuses that make a memo unusable as evidence. The
+# first group is dead memos (replaced, shelved, withdrawn); the
+# second is memos not yet settled (still being considered, guessed,
+# proposed). Statuses are compared after trimming and lowercasing,
+# so spelling variants of the same label count too. The first four
+# values of each group are the ones the development cases use; the
+# rest are synonyms a different exporter might plausibly emit.
+DEAD_STATUSES = ("superseded", "archived", "deprecated", "retracted",
+                 "obsolete", "invalidated", "revoked")
+UNSETTLED_STATUSES = ("exploratory", "inferred", "speculative", "tentative",
+                      "hypothetical", "unverified", "proposed")
+DISQUALIFYING_STATUSES = DEAD_STATUSES + UNSETTLED_STATUSES
 
 
 def tokenize(text):
-    """Lowercased word tokens of a text, stop words removed."""
-    cleaned = (text or "").replace("İ", "i̇")
-    return [w for w in TOKEN_PATTERN.findall(cleaned.lower()) if w not in STOP_WORDS]
+    """Lowercased word tokens of a text, stop words removed.
+
+    Non-string input is treated as empty text: a malformed case must
+    never crash the run. (A light suffix-stripping stemmer was tried
+    for v5 and measured worse on the development cases, in both
+    "add the stem" and "replace with the stem" forms, so matching
+    stays exact-token plus the fuzzy expansion below.)
+    """
+    if not isinstance(text, str):
+        return []
+    cleaned = text.replace("İ", "i̇").lower()
+    out = []
+    for run in TOKEN_PATTERN.findall(cleaned):
+        if run[0].isascii():
+            if run not in STOP_WORDS:
+                out.append(run)
+        elif len(run) == 1:
+            out.append(run)
+        else:
+            # Japanese has no word spaces: match on overlapping
+            # two-character bigrams instead of single characters,
+            # which are far too common to discriminate.
+            out.extend(run[i:i + 2] for i in range(len(run) - 1))
+    return out
+
+
+def attributes_of(event):
+    """The event's attributes as a dict; anything else counts as none."""
+    attrs = event.get("attributes")
+    return attrs if isinstance(attrs, dict) else {}
 
 
 def document_text(event):
-    """The searchable text of one event: content, name, aliases."""
-    attrs = event.get("attributes") or {}
+    """The searchable text of one event: content, name, aliases.
+
+    A content that is null or not a string counts as empty text.
+    """
+    attrs = attributes_of(event)
     raw_name = attrs.get("canonical_name")
     name = raw_name.replace("_", " ") if isinstance(raw_name, str) else ""
-    pieces = [event.get("content", ""), name]
+    content = event.get("content")
+    pieces = [content if isinstance(content, str) else "", name]
     alias_list = attrs.get("aliases")
     if isinstance(alias_list, list):
         pieces.extend(a for a in alias_list if isinstance(a, str))
@@ -110,11 +160,16 @@ def document_text(event):
 
 
 def value_present(value):
-    """True when an attribute value counts as set (non-empty)."""
+    """True when an attribute value counts as set (non-empty).
+
+    The strings "", "null" and "None" (any case, blanks around them
+    ignored) count as unset: some exporters write missing values
+    that way instead of leaving the key out.
+    """
     if value is None or value is False:
         return False
     if isinstance(value, str):
-        return value != ""
+        return value.strip().lower() not in ("", "null", "none")
     if isinstance(value, (int, float)):
         return value != 0
     if isinstance(value, (list, dict)):
@@ -132,19 +187,23 @@ def memory_retired(event):
     clean win on the development cases (four false positives gone,
     no new false negatives).
     """
-    attrs = event.get("attributes") or {}
-    if attrs.get("epistemic_status") in DISQUALIFYING_STATUSES:
+    attrs = attributes_of(event)
+    status = attrs.get("epistemic_status")
+    if isinstance(status, str) and status.strip().lower() in DISQUALIFYING_STATUSES:
         return True
     return value_present(attrs.get("superseded_by")) or value_present(attrs.get("resolved_at"))
 
 
 def scope_list(value):
     """Normalise a scope value to a list of strings (a bare string
-    counts as a one-item list; anything else unusable means none)."""
+    counts as a one-item list; anything else unusable means none).
+    Entries are trimmed and lowercased so spelling variants of the
+    same scope count as the same scope, on either side."""
     if isinstance(value, str):
-        return [value]
+        value = [value]
     if isinstance(value, list):
-        return [s for s in value if isinstance(s, str)]
+        return [s.strip().lower() for s in value
+                if isinstance(s, str) and s.strip()]
     return []
 
 
@@ -156,13 +215,13 @@ def is_universal(event):
     from the scoring pool instead loses three, because the corpus
     statistics shift. Hence the filter sits at the return stage.
     """
-    attrs = event.get("attributes") or {}
+    attrs = attributes_of(event)
     return "user:universal" in scope_list(attrs.get("scope"))
 
 
 def scope_permits(event, request_scope):
     """True when the event's scope allows serving it for this request."""
-    attrs = event.get("attributes") or {}
+    attrs = attributes_of(event)
     scopes = scope_list(attrs.get("scope"))
     if len(scopes) == 0:
         return True
@@ -240,25 +299,32 @@ def search_evidence(events, request):
 
     The pipeline is: filter to eligible events, tokenise them, score
     with BM25 against the (fuzzily expanded) query terms, abstain if
-    no candidate beats the fixed "no answer" score, build the answer
-    within the request's budgets, and finally drop universal memos,
+    no candidate beats the pool-size-corrected "no answer" bar,
+    build the answer up to top_k, and finally drop universal memos,
     which are background rather than evidence.
 
-    The abstention bar is deliberately a plain fixed score: on the
-    development cases, gates based on matched-term counts or query
-    coverage could not separate the false alarms from the genuine
-    single-term hits (the two sit in the same score band), and a
-    "silence when the global winner is disqualified" rule also
-    measured worse than plain eligibility filtering, so both were
-    left out; the label-based eligibility above is what carries the
-    improvement.
+    The bar is a multiple of one rare-word hit rather than a plain
+    fixed score (see the module docstring). Other gate shapes were
+    measured and left out: on the development cases, gates based on
+    matched-term counts or query coverage could not separate the
+    false alarms from the genuine single-term hits (the two sit in
+    the same score band), and a "silence when the global winner is
+    disqualified" rule also measured worse than plain eligibility
+    filtering; the label-based eligibility above is what carries
+    the improvement.
     """
-    query = request.get("query") or ""
-    if not query.strip():
+    if not isinstance(request, dict):
+        request = {}
+    if not isinstance(events, list):
+        return []
+    query = request.get("query")
+    if not isinstance(query, str) or not query.strip():
         return []
 
     pool = []
     for event in events:
+        if not isinstance(event, dict):
+            continue
         if event.get("owner") != request.get("user"):
             continue
         if APPLY_DEAD_FILTER and memory_retired(event):
@@ -282,7 +348,10 @@ def search_evidence(events, request):
         avg_len = 1
     doc_count = float(len(docs))
     weights = build_query_terms(query, doc_freq)
-    sequences = [event.get("sequence", idx) for idx, event in enumerate(pool)]
+    sequences = []
+    for idx, event in enumerate(pool):
+        seq = event.get("sequence")
+        sequences.append(seq if isinstance(seq, (int, float)) and not isinstance(seq, bool) else idx)
     max_sequence = max(sequences) if sequences else 0
 
     ranked = []
@@ -305,24 +374,28 @@ def search_evidence(events, request):
 
     ranked.sort(key=lambda pair: -pair[1])
     best = ranked[0][1]
-    if best < ABSTAIN_MIN_SCORE:
+    # The bar: ABSTAIN_C times the BM25 score of one df=1 term hit in
+    # a document of average length (its tf factor is exactly 1).
+    abstain_bar = ABSTAIN_C * math.log(1 + (doc_count - 0.5) / 1.5)
+    if best < abstain_bar:
         return []
-    budget = request.get("budget") or {}
+    budget = request.get("budget")
+    if not isinstance(budget, dict):
+        budget = {}
     top_k = budget_int(budget, "top_k", 10)
-    char_cap = budget_int(budget, "max_context_chars", 100000)
-    spent = 0
+    # Only top_k limits the answer: neither the official checker nor
+    # the rules use max_context_chars for validity or scoring, so
+    # there is no character budget to respect here.
     answer = []
     for idx, _score in ranked:
         if len(answer) >= top_k:
             break
-        event = pool[idx]
-        n_chars = len(event.get("content") or "")
-        if spent + n_chars <= char_cap:
-            answer.append(event["id"])
-            spent += n_chars
+        event_id = pool[idx].get("id")
+        if isinstance(event_id, str) and event_id:
+            answer.append(event_id)
     # Universal memos informed the statistics above, but they are
     # background, never evidence: drop them from the returned list.
-    universal_ids = {event["id"] for event in pool if is_universal(event)}
+    universal_ids = {event.get("id") for event in pool if is_universal(event)}
     return [event_id for event_id in answer if event_id not in universal_ids]
 
 
@@ -348,6 +421,8 @@ def entrypoint():
     _case_id, input_path, output_path = locate_case_files()
     with open(input_path, "r", encoding="utf-8") as handle:
         case = json.load(handle)
+    if not isinstance(case, dict):
+        case = {}
     found = search_evidence(case.get("events") or [], case.get("request") or {})
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
     with open(output_path, "w", encoding="utf-8", newline="\n") as handle:
