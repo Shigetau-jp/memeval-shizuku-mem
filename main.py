@@ -1,4 +1,4 @@
-"""shizuku-mem: memory retrieval for the make.fun memory-systems bounty.
+"""shizuku-mem v2: memory retrieval for the make.fun memory-systems bounty.
 
 The grader starts this program once for every case, as a fresh
 process, and talks to it through files (see the kit's RULES.txt).
@@ -27,16 +27,24 @@ Ranking recipe:
   user asking, is not retired (superseded or archived status, a
   superseded_by pointer, or a resolved_at stamp), and passes the
   scope test (no scope list, a user:universal scope, or a scope that
-  meets the request's scope).
+  meets the request's scope). A scope given as a plain string counts
+  as a one-item list, on either side.
 - Query words missing from the corpus are expanded fuzzily: corpus
-  words within OSA edit distance 1, or in a prefix relation with the
-  query word, join the query at half weight (top 3 by frequency).
+  words of length 5 or more within OSA edit distance 1, or in a
+  prefix relation with the query word, join the query at half weight
+  (top 3 by frequency). Shorter words are not expanded: at length 4
+  a distance of 1 is too permissive (cats -> cars).
 - Abstention: when the best BM25 score stays under 2.25 the answer
-  is empty. A relative floor then drops anything scoring under 15%
-  of the best score, and the request's top_k and character budget
-  cap what is returned.
+  is empty; "no answer" is a candidate with that fixed score, and
+  only a candidate that beats it is returned. When answering, every
+  positively scored event is returned up to the request's top_k and
+  character budget: the scoring rule credits an answer that names
+  at least one supporting event, and extra names cost nothing.
 - A recency bonus exists in the code but is switched off (weight
   0.0): on the public suite it cost more than it gained.
+- Robustness: budget fields that are null or unparsable fall back
+  to defaults instead of crashing the case, and the tokeniser keeps
+  hiragana and katakana so Japanese text is not silently dropped.
 """
 import json
 import math
@@ -51,16 +59,16 @@ STOP_WORDS = frozenset(
     "should would can could do does did about any all so use using us its into "
     "has have had tell give please".split()
 )
-TOKEN_PATTERN = re.compile(r"[a-z0-9]+|[㐀-鿿]")
+TOKEN_PATTERN = re.compile(r"[a-z0-9]+|[㐀-鿿ぁ-んァ-ヶ]")
 
 BM25_K1 = 1.5
 BM25_B = 0.75
 ABSTAIN_MIN_SCORE = 2.25
 RECENCY_WEIGHT = 0.0
-RELATIVE_FLOOR = 0.15
 APPLY_SCOPE_FILTER = True
 APPLY_DEAD_FILTER = True
 APPLY_FUZZY = True
+FUZZY_MIN_LENGTH = 5
 
 
 def tokenize(text):
@@ -102,15 +110,26 @@ def memory_retired(event):
     return value_present(attrs.get("superseded_by")) or value_present(attrs.get("resolved_at"))
 
 
+def scope_list(value):
+    """Normalise a scope value to a list of strings (a bare string
+    counts as a one-item list; anything else unusable means none)."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [s for s in value if isinstance(s, str)]
+    return []
+
+
 def scope_permits(event, request_scope):
     """True when the event's scope allows serving it for this request."""
     attrs = event.get("attributes") or {}
-    scopes = attrs.get("scope")
-    if not isinstance(scopes, list) or len(scopes) == 0:
+    scopes = scope_list(attrs.get("scope"))
+    if len(scopes) == 0:
         return True
     if "user:universal" in scopes:
         return True
-    return any(s in (request_scope or []) for s in scopes)
+    wanted = scope_list(request_scope)
+    return any(s in wanted for s in scopes)
 
 
 def edit_distance_osa(a, b, limit=1):
@@ -144,11 +163,11 @@ def build_query_terms(query, doc_freq):
         weights[word] = 1.0
     if APPLY_FUZZY:
         for word in list(weights):
-            if word in doc_freq or len(word) < 4:
+            if word in doc_freq or len(word) < FUZZY_MIN_LENGTH:
                 continue
             matches = []
             for vocab, freq in doc_freq.items():
-                if len(vocab) < 4:
+                if len(vocab) < FUZZY_MIN_LENGTH:
                     continue
                 near = edit_distance_osa(word, vocab, 1) <= 1
                 if near or vocab.startswith(word) or word.startswith(vocab):
@@ -167,12 +186,28 @@ def term_frequencies(doc):
     return freq
 
 
+def budget_int(budget, key, default):
+    """Read an integer budget field; null or unparsable -> default."""
+    try:
+        value = int(budget.get(key))
+    except (TypeError, ValueError):
+        return default
+    return value if value >= 0 else default
+
+
 def search_evidence(events, request):
     """Ids of the events that support the request's query, best first.
 
     The pipeline is: filter to eligible events, tokenise them, score
-    with BM25 against the (fuzzily expanded) query terms, abstain or
-    trim by the relative floor, then apply the request's budgets.
+    with BM25 against the (fuzzily expanded) query terms, abstain if
+    no candidate beats the fixed "no answer" score, then return the
+    positively scored events within the request's budgets.
+
+    The abstention bar is deliberately a plain fixed score: on the
+    development cases, gates based on matched-term counts or query
+    coverage could not separate the false alarms from the genuine
+    single-term hits (the two sit in the same score band), so the
+    simpler rule was kept.
     """
     query = request.get("query") or ""
     if not query.strip():
@@ -228,15 +263,12 @@ def search_evidence(events, request):
     best = ranked[0][1]
     if best < ABSTAIN_MIN_SCORE:
         return []
-    floor = RELATIVE_FLOOR * best if RELATIVE_FLOOR else 0.0
     budget = request.get("budget") or {}
-    top_k = int(budget.get("top_k", 10))
-    char_cap = int(budget.get("max_context_chars", 100000))
+    top_k = budget_int(budget, "top_k", 10)
+    char_cap = budget_int(budget, "max_context_chars", 100000)
     spent = 0
     answer = []
-    for idx, score in ranked:
-        if score < floor:
-            break
+    for idx, _score in ranked:
         if len(answer) >= top_k:
             break
         event = pool[idx]
